@@ -1,0 +1,24 @@
+# Game files and anything derived from them: never commit these.
+*.bin
+*.elf
+*.prx
+*.sprx
+*.self
+*.pkg
+*.apk
+*.assets
+*.resS
+globalgamemanagers*
+linked-exports.txt
+out/
+*_out/
+*_user/
+sds_override/
+*passdump*
+*.tar
+# APK art made from the game's sce_sys images
+sds_assets/
+# Logs (may contain paths to your dump)
+*.log
+*logcat*.txt
+__pycache__/
