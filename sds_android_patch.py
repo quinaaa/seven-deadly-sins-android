@@ -50,6 +50,12 @@ RUNTIME_SDS_C = r'''/* sds-android: The Seven Deadly Sins: Knights of Britannia 
 #include <pthread.h>
 #include <errno.h>
 #include <time.h>
+#include <unistd.h>
+#include <signal.h>
+#if defined(__aarch64__)
+#include <link.h>
+#include <ucontext.h>
+#endif
 
 unsigned char *runtime_probe_image(void);
 
@@ -161,9 +167,126 @@ int runtime_sds_defer_module(int m) {
     return is_plugin(m) && module_init[m];
 }
 
+/* ---- sds-android-cheats: Infinite Health, Infinite Magic, 1 Hit Kill, switched live like DMC4's ----
+ * Mono's AOT code of Assembly-CSharp in MonoAssembliesPS4.prx (v01.03; method -> code through the AOT
+ * code_offsets table, checked against the IL): NkObjPly.addDmgHp and NkObjPly_Hawk.addDmgHp (damage to the
+ * player on this phone), NkPlayerStatus.useMP (both), naka.skillAtkDmgPt (the damage of every attack from a
+ * character). Installed once, before the game's first plugin load (sceKernelLoadStartModule), long before gameplay
+ * runs any of them: each method's first 8 bytes (sub rsp,N; mov [rsp],reg) become a jump to a stub in the zero gap
+ * after Mono's code, which tests the cheat's flag byte (a page of its own in the gap before Mono's data):
+ *   off: the 8 bytes, then back;  on: ret (health, magic) / atkData.dmgPt (+0x78) = 999999, ret (onehit).
+ * While the game runs only the flag bytes change (no code is written), from SDS_CHEATS_FILE (gow3data/cheats.state:
+ * health=, magic=, onehit= 0|1, the launcher's Cheat tab and the in-game menu), read again every 300 ms. When
+ * they are in, SDS_CHEATS_FILE.on is written (the in-game menu enables its switches). Nothing is written unless
+ * every site and both gaps hold exactly what v01.03 has there. */
+#include <sys/mman.h>
+#define SDS_CHEAT_STUBS 0x39ea200u /* image: Mono's code ends at 0x39ea190, zero up to 0x39ed690 */
+#define SDS_CHEAT_FLAGS 0x39ef000u /* image: a zero page between Mono's relro (0x39ed690) and data (0x39f1690) */
+static const char *const sds_cheat_names[] = {"health", "magic", "onehit"};
+struct sds_cheat_site { uint8_t cheat; uint32_t offset; const uint8_t old[8]; uint8_t len; const uint8_t on[15]; };
+static const struct sds_cheat_site sds_cheat_sites[] = {
+    {0, 0x23aa360, {0x48, 0x83, 0xec, 0x58, 0x4c, 0x89, 0x24, 0x24}, 1, {0xc3}}, /* NkObjPly.addDmgHp */
+    {0, 0x23d7cf0, {0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0x3c, 0x24}, 1, {0xc3}}, /* NkObjPly_Hawk.addDmgHp */
+    {1, 0x23e4d10, {0x48, 0x83, 0xec, 0x18, 0x48, 0x89, 0x3c, 0x24}, 1, {0xc3}}, /* NkPlayerStatus.useMP */
+    {1, 0x23e4d40, {0x48, 0x83, 0xec, 0x28, 0x4c, 0x89, 0x34, 0x24}, 1, {0xc3}}, /* NkPlayerStatus.useMP(float,bool) */
+    /* test rdi,rdi; je +9; mov eax,999999.0f; mov [rdi+0x78],eax; ret; ret */
+    {2, 0x2378830, {0x48, 0x83, 0xec, 0x18, 0x4c, 0x89, 0x34, 0x24}, 15,
+     {0x48, 0x85, 0xff, 0x74, 0x09, 0xb8, 0xf0, 0x23, 0x74, 0x49, 0x89, 0x47, 0x78, 0xc3, 0xc3}}, /* naka.skillAtkDmgPt */
+};
+#define SDS_CHEAT_SITES (sizeof(sds_cheat_sites) / sizeof(*sds_cheat_sites))
+#define SDS_CHEAT_STUB 48 /* bytes per stub */
+static volatile uint8_t *sds_cheat_flags;
+static char sds_cheat_file[512];
+
+static int sds_cheat_zero(const uint8_t *p, size_t n) { while (n--) if (*p++) return 0; return 1; }
+static int sds_cheat_prot(uint8_t *p, size_t n, int prot) {
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t first = (uintptr_t)p & ~(page - 1), last = ((uintptr_t)p + n + page - 1) & ~(page - 1);
+    return mprotect((void *)first, last - first, prot);
+}
+static void sds_cheat_put32(uint8_t *p, int32_t v) { memcpy(p, &v, 4); }
+
+/* Builds one stub at s for site c (ip-relative, so it works wherever the image is). */
+static void sds_cheat_stub(uint8_t *s, uint8_t *site, const struct sds_cheat_site *c) {
+    uint8_t *flag = (uint8_t *)sds_cheat_flags + c->cheat;
+    s[0] = 0x80; s[1] = 0x3d; sds_cheat_put32(s + 2, (int32_t)(flag - (s + 7))); s[6] = 0x00; /* cmp byte [rip+flag],0 */
+    s[7] = 0x75; s[8] = 13;                                                         /* jne on */
+    memcpy(s + 9, c->old, 8);                                                       /* sub rsp,N; mov [rsp],reg */
+    s[17] = 0xe9; sds_cheat_put32(s + 18, (int32_t)((site + 8) - (s + 22)));                  /* jmp site+8 */
+    memcpy(s + 22, c->on, c->len);                                                  /* on: */
+}
+
+static void sds_cheat_read(void) {
+    char buf[256] = "";
+    FILE *in = fopen(sds_cheat_file, "r");
+    if (in) { size_t n = fread(buf, 1, sizeof(buf) - 1, in); buf[n] = 0; fclose(in); }
+    for (int k = 0; k < 3; ++k) {
+        int v = 0;
+        for (char *line = buf; line && *line; line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL) {
+            size_t len = strlen(sds_cheat_names[k]);
+            if (!strncmp(line, sds_cheat_names[k], len) && line[len] == '=') v = line[len + 1] == '1';
+        }
+        if (sds_cheat_flags[k] != v) {
+            sds_cheat_flags[k] = (uint8_t)v;
+            fprintf(stderr, "sds-android: cheat %s %s\n", sds_cheat_names[k], v ? "on" : "off");
+        }
+    }
+}
+static void *sds_cheat_watch(void *unused) {
+    (void)unused;
+    for (;;) { usleep(300000); sds_cheat_read(); }
+    return NULL;
+}
+
+static void sds_apply_cheats(void) {
+    const char *file = getenv("SDS_CHEATS_FILE");
+    if (!file || !*file || strlen(file) + 4 >= sizeof(sds_cheat_file)) return;
+    uint8_t *image = (uint8_t *)runtime_probe_image();
+    if (!image) return;
+    uint8_t *stubs = image + SDS_CHEAT_STUBS, *flags = image + SDS_CHEAT_FLAGS;
+    for (size_t i = 0; i < SDS_CHEAT_SITES; ++i)
+        if (memcmp(image + sds_cheat_sites[i].offset, sds_cheat_sites[i].old, 8) != 0) {
+            fprintf(stderr, "sds-android: cheats not installed: the code at +0x%x is not v01.03's\n", sds_cheat_sites[i].offset);
+            return;
+        }
+    if (!sds_cheat_zero(stubs, SDS_CHEAT_SITES * SDS_CHEAT_STUB) || !sds_cheat_zero(flags, 64)) {
+        fprintf(stderr, "sds-android: cheats not installed: the gaps after Mono's code are not empty\n");
+        return;
+    }
+    if (sds_cheat_prot(flags, 64, PROT_READ | PROT_WRITE) || sds_cheat_prot(stubs, SDS_CHEAT_SITES * SDS_CHEAT_STUB, PROT_READ | PROT_WRITE | PROT_EXEC)) {
+        fprintf(stderr, "sds-android: cheats not installed: cannot write the image (%s)\n", strerror(errno));
+        return;
+    }
+    for (size_t i = 0; i < SDS_CHEAT_SITES; ++i)
+        if (sds_cheat_prot(image + sds_cheat_sites[i].offset, 8, PROT_READ | PROT_WRITE | PROT_EXEC)) {
+            fprintf(stderr, "sds-android: cheats not installed: cannot write the code (%s)\n", strerror(errno));
+            return;
+        }
+    sds_cheat_flags = flags;
+    strcpy(sds_cheat_file, file);
+    sds_cheat_read(); /* the state the launcher saved, before any stub can run */
+    for (size_t i = 0; i < SDS_CHEAT_SITES; ++i) {
+        uint8_t *site = image + sds_cheat_sites[i].offset, *s = stubs + i * SDS_CHEAT_STUB;
+        sds_cheat_stub(s, site, &sds_cheat_sites[i]);
+        __builtin___clear_cache((char *)s, (char *)s + SDS_CHEAT_STUB);
+        uint8_t jump[8] = {0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90}; /* jmp stub; nop x3 */
+        sds_cheat_put32(jump + 1, (int32_t)(s - (site + 5)));
+        memcpy(site, jump, 8);
+        __builtin___clear_cache((char *)site, (char *)site + 8);
+    }
+    char marker[sizeof(sds_cheat_file) + 4];
+    snprintf(marker, sizeof(marker), "%s.on", file);
+    FILE *out = fopen(marker, "w");
+    if (out) { fputs("1\n", out); fclose(out); }
+    pthread_t th;
+    if (!pthread_create(&th, NULL, sds_cheat_watch, NULL)) pthread_detach(th);
+    fprintf(stderr, "sds-android: cheats installed (Infinite Health, Infinite Magic, 1 Hit Kill; %s)\n", file);
+}
+
 static ABI int32_t sds_load_start_module(const char *path, uint64_t args, const void *argp, uint32_t flags,
                                          const void *opt, int32_t *result) {
     (void)opt;
+    { static pthread_once_t cheats_once = PTHREAD_ONCE_INIT; pthread_once(&cheats_once, sds_apply_cheats); } /* sds-android-cheats */
     int m = path ? module_by_path(path) : -1;
     if (result) *result = 0;
     if (m >= 0) {
@@ -233,11 +356,96 @@ static int raise_pending;               /* the target has not entered the handle
 static pthread_t raise_target;          /* valid while raise_pending; set under raise_lock */
 static pthread_mutex_t raise_lock = PTHREAD_MUTEX_INITIALIZER;
 static int host_signal(void) { return SIGRTMIN + 5; }
+/* sds-android-recompsig: B4S's recompiled code (bsr_recomp.so) runs the guest with its registers in host
+ * registers and its stack below the rsp FEX last saw: a GC signal that lands there must wait like one in JIT code
+ * (the raiser sends it again), or the handler would run on the live frames with stale registers (stopped 139). */
+#if defined(__aarch64__)
+static uintptr_t recomp_lo, recomp_hi, recomp_base;
+static int find_recomp(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size; (void)data;
+    if (!info->dlpi_name || !strstr(info->dlpi_name, "recomp.so")) return 0;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
+        const uintptr_t a = info->dlpi_addr + ph->p_vaddr, b = a + ph->p_memsz;
+        if (!recomp_lo || a < recomp_lo) recomp_lo = a;
+        if (b > recomp_hi) recomp_hi = b;
+    }
+    recomp_base = info->dlpi_addr;
+    return 1;
+}
+/* sds-android-faultlog: the game stopped with 139 and nothing in the log: every SIGSEGV / SIGBUS / SIGILL (the
+ * first 40) is written to the log with its pc (and its offset in bsr_recomp.so when it is there, for nm on
+ * recomp.unstripped.so), the address and lr, then handed to the handler that was there before (FEX's). */
+static struct sigaction old_fault[3];
+static int faults_logged;
+/* runtime_probe_image() (declared above): the game image's base; the SDS image is about 62 MiB. */
+static uintptr_t image_lo, image_hi;
+/* sds-android-faultlog2: a guest fault (FEX's code) also gives its guest registers and the image offsets found in
+ * the 64 words at rsp: the return addresses of its callers, the native one that passed a bad pointer among them. */
+static void guest_fault_log(void *raw) {
+    GuestRegs r;
+    memset(&r, 0, sizeof(r));
+    if (guest_cpu_signal_regs(raw, &r) != GUEST_CPU_IN_GUEST) return;
+    char b[1024];
+    int n = snprintf(b, sizeof(b), "SDS guest fault: rip %#lx (image +%#lx) rdi %#lx rsi %#lx rax %#lx rbx %#lx rsp %#lx; stack:",
+                     (unsigned long)r.rip, (unsigned long)(r.rip >= image_lo && r.rip < image_hi ? r.rip - image_lo : 0),
+                     (unsigned long)r.gpr[GUEST_RDI], (unsigned long)r.gpr[GUEST_RSI], (unsigned long)r.gpr[GUEST_RAX],
+                     (unsigned long)r.gpr[GUEST_RBX], (unsigned long)r.gpr[GUEST_RSP]);
+    const uint64_t *sp = (const uint64_t *)(uintptr_t)r.gpr[GUEST_RSP];
+    for (int i = 0; sp && i < 64 && n > 0 && n < (int)sizeof(b) - 32; ++i)
+        if (sp[i] >= image_lo && sp[i] < image_hi)
+            n += snprintf(b + n, sizeof(b) - (size_t)n, " [%d]+%#lx", i, (unsigned long)(sp[i] - image_lo));
+    if (n > 0 && n < (int)sizeof(b) - 1) { b[n++] = '\n'; ssize_t w = write(1, b, (size_t)n); (void)w; }
+}
+static void fault_log(int sig, siginfo_t *si, void *raw) {
+    ucontext_t *u = (ucontext_t *)raw;
+    const uintptr_t pc = (uintptr_t)u->uc_mcontext.pc, lr = (uintptr_t)u->uc_mcontext.regs[30];
+    /* sds-android-faultlog3: SIGBUS is FEX's own unaligned-access path (it handles them, the game goes on): those
+     * used up the 40 lines before the real fault (Seeker, 2026-12-12: 40 signal 7, then "Guest fault (signal 11) at
+     * guest offset 0x8fb974" with no line of ours). Only SIGSEGV and SIGILL are logged, the guest fault on its own count. */
+    if (sig != SIGBUS && __atomic_add_fetch(&faults_logged, 1, __ATOMIC_RELAXED) <= 40) {
+        char b[320];
+        const int in_pc = recomp_hi && pc >= recomp_lo && pc < recomp_hi;
+        const int in_lr = recomp_hi && lr >= recomp_lo && lr < recomp_hi;
+        int n = snprintf(b, sizeof(b), "SDS fault: signal %d pc %#lx%s%#lx lr %#lx%s%#lx addr %#lx sp %#lx\n",
+                         sig, (unsigned long)pc, in_pc ? " = recomp.so+" : " +", (unsigned long)(in_pc ? pc - recomp_base : 0),
+                         (unsigned long)lr, in_lr ? " = recomp.so+" : " +", (unsigned long)(in_lr ? lr - recomp_base : 0),
+                         (unsigned long)si->si_addr, (unsigned long)u->uc_mcontext.sp);
+        if (n > 0) { ssize_t w = write(1, b, (size_t)n); (void)w; }
+    }
+    static int guest_logged;
+    if (sig == SIGSEGV && image_hi && (uintptr_t)si->si_addr < 0x10000 &&
+        __atomic_add_fetch(&guest_logged, 1, __ATOMIC_RELAXED) <= 8) guest_fault_log(raw); /* a null pointer */
+    struct sigaction *o = &old_fault[sig == SIGSEGV ? 0 : sig == SIGBUS ? 1 : 2];
+    if (o->sa_flags & SA_SIGINFO) { o->sa_sigaction(sig, si, raw); return; }
+    if (o->sa_handler == SIG_DFL || o->sa_handler == SIG_IGN) { signal(sig, SIG_DFL); return; } /* runs again and stops */
+    o->sa_handler(sig);
+}
+static void install_fault_log(void) {
+    static const int sigs[3] = {SIGSEGV, SIGBUS, SIGILL};
+    image_lo = (uintptr_t)runtime_probe_image(); image_hi = image_lo ? image_lo + 0x4000000 : 0;
+    for (int i = 0; i < 3; ++i) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = fault_log;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+        sigemptyset(&sa.sa_mask);
+        sigaction(sigs[i], &sa, &old_fault[i]);
+    }
+}
+#endif
 static void deliver(int sig, siginfo_t *info, void *raw) {
     (void)sig; (void)info;
     const uint64_t handler = __atomic_load_n(&guest_handlers[PS4_SIGUSR1 - 1], __ATOMIC_ACQUIRE);
     /* Real-time signals queue: an extra copy, or one meant for another raise, does nothing. */
     if (!handler || !__atomic_load_n(&raise_pending, __ATOMIC_ACQUIRE) || !pthread_equal(raise_target, pthread_self())) return;
+#if defined(__aarch64__)
+    { /* sds-android-recompsig: inside recompiled code: not here, the raiser sends it again */
+        const uintptr_t pc = (uintptr_t)((ucontext_t *)raw)->uc_mcontext.pc;
+        if (recomp_hi && pc >= recomp_lo && pc < recomp_hi) return;
+    }
+#endif
     GuestRegs regs;
     memset(&regs, 0, sizeof(regs));
     const int where = guest_cpu_signal_regs(raw, &regs);
@@ -269,6 +477,14 @@ static void ensure_host_signal(void) {
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&sa.sa_mask);
     sigaction(host_signal(), &sa, NULL);
+#if defined(__aarch64__)
+    dl_iterate_phdr(find_recomp, NULL); /* sds-android-recompsig: loaded before the first guest code */
+    if (recomp_hi) printf("SDS: GC signals wait outside the recompiled code (%#lx-%#lx)\n", (unsigned long)recomp_lo, (unsigned long)recomp_hi);
+    if (recomp_hi && getenv("SDS_FAULT_LOG") && getenv("SDS_FAULT_LOG")[0] == '1') { /* sds-android-faultlog */
+        install_fault_log();
+        printf("SDS: faults logged (SDS_FAULT_LOG=1), recomp.so loaded at %#lx\n", (unsigned long)recomp_base);
+    }
+#endif
 }
 static ABI int32_t sds_install_exception(int32_t signum, void *handler) {
     if (signum < 1 || signum > 128) return (int32_t)0x80020016;
@@ -645,12 +861,17 @@ static const char *sds_wholesale_nids[] = {
     "3OnubUs02UM#libSceNpWebApi",
 };
 
-/* ---- texture quality (SDS_TEXTURE_QUALITY=1..3) ----
- * Unity's QualitySettings in Media/globalgamemanagers (v01.03: the object at 62000) set
+/* ---- texture quality (SDS_TEXTURE_QUALITY=1..3) and shadow quality (SDS_SHADOW_QUALITY=0..3) ----
+ * Unity's QualitySettings in Media/globalgamemanagers (v01.03: the object at 62000, 6 levels of 88
+ * bytes after the name: pixelLightCount, shadows, shadowResolution, shadowProjection, shadowCascades,
+ * shadowDistance, ..., textureQuality at +48) set
  * textureQuality, Unity's master texture mip limit: 1 loads every texture at half size (a
  * quarter of the memory), 2 at a quarter, 3 at an eighth. On the phone the game's textures fill
  * both its own memory and the GPU's copy; full size ran an 8 GB phone out of RAM in quest 2.
- * A copy with the new value goes to <user>/sds_override and is mounted over the original; the game
+ * sds-android-shadowq: the launcher's Shadows card (OFF / LOW / MEDIUM / HIGH) in every level:
+ * 0 no shadows (Unity does not render the maps at all), 1 hard shadows, low resolution, one cascade,
+ * at most 20 m, 2 the level's own type, medium resolution, at most two cascades and 40 m, 3 the game's own.
+ * A copy with the new values goes to <user>/sds_override and is mounted over the original; the game
  * folder is never written. Any other file layout is left alone. */
 #include <sys/stat.h>
 int runtime_file_mount(const char *guest, const char *host);
@@ -659,30 +880,45 @@ int runtime_file_mount(const char *guest, const char *host);
 void runtime_sds_configure_files(const char *app0, const char *user) {
     const char *env = getenv("SDS_TEXTURE_QUALITY");
     const int quality = env ? atoi(env) : 0;
-    if (!sds_active() || quality < 1 || quality > 3) return;
+    const char *senv = getenv("SDS_SHADOW_QUALITY");
+    const int shadow = senv && *senv ? atoi(senv) : 3;
+    const int do_tex = quality >= 1 && quality <= 3, do_shadow = shadow >= 0 && shadow <= 2;
+    if (!sds_active() || (!do_tex && !do_shadow)) return;
     char source[700], dir[700], target[760], temp[780];
     snprintf(source, sizeof(source), "%s/Media/globalgamemanagers", app0);
     FILE *f = fopen(source, "rb");
-    if (!f) { fprintf(stderr, "sds-android: texture quality: %s not found\n", source); return; }
+    if (!f) { fprintf(stderr, "sds-android: quality settings: %s not found\n", source); return; }
     unsigned char *d = malloc(SDS_GGM_SIZE + 1);
     const size_t n = d ? fread(d, 1, SDS_GGM_SIZE + 1, f) : 0;
     fclose(f);
-    if (n != SDS_GGM_SIZE) { fprintf(stderr, "sds-android: texture quality: globalgamemanagers is not v01.03's, left alone\n"); free(d); return; }
+    if (n != SDS_GGM_SIZE) { fprintf(stderr, "sds-android: quality settings: globalgamemanagers is not v01.03's, left alone\n"); free(d); return; }
     uint32_t p = SDS_QUALITY_AT, count, len;
     memcpy(&count, d + p + 4, 4); p += 8;
-    uint32_t spots[16]; int ok = count >= 1 && count <= 16;
+    uint32_t base[16]; int ok = count >= 1 && count <= 16;
     for (uint32_t i = 0; ok && i < count; ++i) {
         memcpy(&len, d + p, 4);
         if (len == 0 || len > 32) { ok = 0; break; }
         for (uint32_t c = 0; c < len; ++c) if (d[p + 4 + c] < 0x20 || d[p + 4 + c] > 0x7e) ok = 0;
         p = (p + 4 + len + 3) & ~3u;
-        spots[i] = p + 48;  /* after pixelLightCount .. blendWeights */
-        int32_t old; memcpy(&old, d + spots[i], 4);
-        if (old < 0 || old > 3) ok = 0;
+        base[i] = p;
+        int32_t tex, type, res, cascades;
+        memcpy(&tex, d + p + 48, 4); memcpy(&type, d + p + 4, 4); memcpy(&res, d + p + 8, 4); memcpy(&cascades, d + p + 16, 4);
+        if (tex < 0 || tex > 3 || type < 0 || type > 2 || res < 0 || res > 3 || (cascades != 1 && cascades != 2 && cascades != 4)) ok = 0;
         p += 88;
     }
-    if (!ok || p != SDS_QUALITY_AT + 608) { fprintf(stderr, "sds-android: texture quality: QualitySettings not where v01.03 has it, left alone\n"); free(d); return; }
-    for (uint32_t i = 0; i < count; ++i) { const int32_t v = quality; memcpy(d + spots[i], &v, 4); }
+    if (!ok || p != SDS_QUALITY_AT + 608) { fprintf(stderr, "sds-android: quality settings: QualitySettings not where v01.03 has it, left alone\n"); free(d); return; }
+    for (uint32_t i = 0; i < count; ++i) {
+        unsigned char *q = d + base[i];
+        if (do_tex) { const int32_t v = quality; memcpy(q + 48, &v, 4); }
+        if (do_shadow) {
+            int32_t type, res, cascades; float dist;
+            memcpy(&type, q + 4, 4); memcpy(&res, q + 8, 4); memcpy(&cascades, q + 16, 4); memcpy(&dist, q + 20, 4);
+            if (shadow == 0) type = 0;
+            else if (shadow == 1) { if (type) type = 1; res = 0; cascades = 1; if (dist > 20.0f) dist = 20.0f; }
+            else { res = res > 1 ? 1 : res; if (cascades > 2) cascades = 2; if (dist > 40.0f) dist = 40.0f; }
+            memcpy(q + 4, &type, 4); memcpy(q + 8, &res, 4); memcpy(q + 16, &cascades, 4); memcpy(q + 20, &dist, 4);
+        }
+    }
     snprintf(dir, sizeof(dir), "%s/sds_override", user);
     snprintf(target, sizeof(target), "%s/globalgamemanagers", dir);
     snprintf(temp, sizeof(temp), "%s.tmp", target);
@@ -691,9 +927,11 @@ void runtime_sds_configure_files(const char *app0, const char *user) {
     const int written = f && fwrite(d, 1, n, f) == n;
     if (f) fclose(f);
     free(d);
-    if (!written || rename(temp, target)) { fprintf(stderr, "sds-android: texture quality: cannot write %s\n", target); remove(temp); return; }
-    if (runtime_file_mount("/app0/Media/globalgamemanagers", target)) { fprintf(stderr, "sds-android: texture quality: no free mount\n"); return; }
-    fprintf(stderr, "sds-android: texture quality %d (textures at 1/%d size) in %u quality levels\n", quality, 1 << quality, count);
+    if (!written || rename(temp, target)) { fprintf(stderr, "sds-android: quality settings: cannot write %s\n", target); remove(temp); return; }
+    if (runtime_file_mount("/app0/Media/globalgamemanagers", target)) { fprintf(stderr, "sds-android: quality settings: no free mount\n"); return; }
+    static const char *const shadow_names[] = {"off", "low", "medium", "high"};
+    fprintf(stderr, "sds-android: texture quality %d (textures at 1/%d size), shadows %s, in %u quality levels\n",
+            do_tex ? quality : 0, do_tex ? 1 << quality : 1, shadow_names[do_shadow ? shadow : 3], count);
 }
 
 /* Active only for the game run with GOW3_LINKED_EXPORTS (sds_android_run.sh), so other ports
@@ -919,6 +1157,24 @@ BIONIC_MEM_OLD = ('    export GOW3_GC_BUDGET_MB=${GOW3_GC_BUDGET_MB:-2048}\n'
 BIONIC_MEM_NEW = ('    export GOW3_GC_BUDGET_MB=${GOW3_GC_BUDGET_MB:-1024} # sds-android-mem: 2048 thrashed on 8 GB\n'
                   '    # sds-android-reso:')
 
+# sds-android-mem2: the budget by the device's RAM. 1024 MiB stays for up to 10 GB (8 GB phones,
+# Quest 2); a 12 GB POCO F6 used ~2 GiB of GPU memory in later areas, so 1024 kept the collector
+# evicting on every submission without getting under it (stutter, then HyperOS killed the app):
+# 2560 MiB above 10 GB. GOW3_GC_BUDGET_MB in sds.env still wins.
+# mem3: run-bionic.sh runs with set -u, so the unset variable is read as ${GOW3_GC_BUDGET_MB:-}
+# (mem2 stopped the game with "parameter not set").
+BIONIC_MEM2_BROKEN = '    if [ -z "$GOW3_GC_BUDGET_MB" ]; then # sds-android-mem sds-android-mem2: by RAM\n'
+BIONIC_MEM2_LINE = '    export GOW3_GC_BUDGET_MB=${GOW3_GC_BUDGET_MB:-1024} # sds-android-mem: 2048 thrashed on 8 GB\n'
+BIONIC_MEM2_NEW = ('    if [ -z "${GOW3_GC_BUDGET_MB:-}" ]; then # sds-android-mem sds-android-mem2 mem3: by RAM (set -u)\n'
+                   '        sds_ram_kb=0\n'
+                   '        while read -r sds_key sds_value sds_unit; do\n'
+                   '            [ "$sds_key" = "MemTotal:" ] && sds_ram_kb=$sds_value && break\n'
+                   '        done < /proc/meminfo\n'
+                   '        if [ "${sds_ram_kb:-0}" -gt 10485760 ]; then GOW3_GC_BUDGET_MB=2560; else GOW3_GC_BUDGET_MB=1024; fi\n'
+                   '        echo "SDS: $((sds_ram_kb / 1024)) MiB RAM, texture budget ${GOW3_GC_BUDGET_MB} MiB (sds-android-mem2)"\n'
+                   '    fi\n'
+                   '    export GOW3_GC_BUDGET_MB\n')
+
 FILE_OLD = '    runtime_dmc_configure_files(app0,user); /* dmc-android-reso */\n'
 FILE_NEW = FILE_OLD + '    runtime_sds_configure_files(app0,user); /* sds-android-texq: src/runtime_sds.c */\n'
 FILE_DECL_OLD = 'void runtime_dmc_configure_files(const char *app0,const char *user);\n'
@@ -926,6 +1182,36 @@ FILE_DECL_NEW = FILE_DECL_OLD + 'void runtime_sds_configure_files(const char *ap
 # The phone: textures at half size by default (sds.env SDS_TEXTURE_QUALITY=0 for full size).
 BIONIC_TEXQ_OLD = '    export GOW3_DMEM_MB=${SDS_DMEM_MB:-5056}\n'
 BIONIC_TEXQ_NEW = (BIONIC_TEXQ_OLD + '    export SDS_TEXTURE_QUALITY=${SDS_TEXTURE_QUALITY:-1} # sds-android-texq: half-size textures (RAM)\n')
+
+
+# sds-android-pinmtk: as DMC4 and Basara (dmc4-android-pinmtk, bsr-android-pinmtk): on a MediaTek phone the game runs
+# on the cores at least half as fast as the fastest (Dimensity 7300: cpu4-7), where sds.env used to say
+# GOW3_THOR_CPUS=4-7 by hand. sds.env: SDS_PIN=0 off, SDS_PIN=1 on any phone, GOW3_THOR_CPUS a list of its own.
+BIONIC_PIN_OLD = 'if [ "${GOW3_GAME_TITLE:-}" = CUSA08054 ]; then\n    unset GOW3_RENDER_RES\n'
+BIONIC_PIN_NEW = BIONIC_PIN_OLD + """    case "$(getprop ro.soc.manufacturer 2>/dev/null)$(getprop ro.hardware 2>/dev/null)" in # sds-android-pinmtk
+        *[Mm]edia[Tt]ek*|*mt[0-9]*) sds_pin_default=1 ;;
+        *) sds_pin_default=0 ;;
+    esac
+    if [ -z "${GOW3_THOR_CPUS:-}" ] && [ "${SDS_PIN:-$sds_pin_default}" = 1 ]; then
+        sds_speed() { cat "$1/cpu_capacity" 2>/dev/null || cat "$1/cpufreq/cpuinfo_max_freq" 2>/dev/null || echo 0; }
+        sds_max=0 sds_all=0
+        for sds_c in /sys/devices/system/cpu/cpu[0-9]*; do
+            sds_v=$(sds_speed "$sds_c"); sds_all=$((sds_all + 1))
+            [ "${sds_v:-0}" -gt "$sds_max" ] && sds_max=$sds_v
+        done
+        sds_list= sds_n=0
+        for sds_c in /sys/devices/system/cpu/cpu[0-9]*; do
+            sds_v=$(sds_speed "$sds_c")
+            if [ $((${sds_v:-0} * 2)) -ge "$sds_max" ]; then
+                sds_list=${sds_list:+$sds_list,}${sds_c##*cpu}; sds_n=$((sds_n + 1))
+            fi
+        done
+        if [ "$sds_max" -gt 0 ] && [ "$sds_n" -ge 4 ] && [ "$sds_n" -lt "$sds_all" ]; then
+            export GOW3_THOR_CPUS=$sds_list
+        fi
+    fi
+    echo "SDS: fast cores ${GOW3_THOR_CPUS:-not pinned} (SDS_PIN, GOW3_THOR_CPUS in sds.env)"
+"""
 
 
 def android(root):
@@ -973,17 +1259,272 @@ def android(root):
         write(path, replace_once(text, BIONIC_RESO_OLD, BIONIC_RESO_NEW, 'run-bionic.sh resolution'), crlf)
         print('tools/android/device/run-bionic.sh: patched (CUSA08054 720p/540p)')
     text, crlf = read(path)
-    if 'sds-android-mem' in text:
-        print('tools/android/device/run-bionic.sh (texture budget): already patched')
-    else:
-        write(path, replace_once(text, BIONIC_MEM_OLD, BIONIC_MEM_NEW, 'run-bionic.sh texture budget'), crlf)
+    if 'sds-android-mem' not in text:
+        text = replace_once(text, BIONIC_MEM_OLD, BIONIC_MEM_NEW, 'run-bionic.sh texture budget')
+        write(path, text, crlf)
         print('tools/android/device/run-bionic.sh: patched (CUSA08054 texture budget 1024 MiB)')
+    if BIONIC_MEM2_BROKEN in text:
+        text = text.replace(BIONIC_MEM2_BROKEN, BIONIC_MEM2_NEW.split('\n')[0] + '\n')
+        write(path, text, crlf)
+        print('tools/android/device/run-bionic.sh: texture budget by RAM fixed (set -u)')
+    if 'sds-android-mem2' in text:
+        print('tools/android/device/run-bionic.sh (texture budget by RAM): already patched')
+    else:
+        write(path, replace_once(text, BIONIC_MEM2_LINE, BIONIC_MEM2_NEW, 'run-bionic.sh texture budget by RAM'), crlf)
+        print('tools/android/device/run-bionic.sh: patched (CUSA08054 texture budget by RAM: 1024 / 2560 MiB)')
     text, crlf = read(path)
     if 'sds-android-texq' in text:
         print('tools/android/device/run-bionic.sh (texture quality): already patched')
     else:
         write(path, replace_once(text, BIONIC_TEXQ_OLD, BIONIC_TEXQ_NEW, 'run-bionic.sh texture quality'), crlf)
         print('tools/android/device/run-bionic.sh: patched (CUSA08054 half-size textures)')
+    text, crlf = read(path)
+    if 'sds-android-pinmtk' in text:
+        print('tools/android/device/run-bionic.sh (fast cores): already patched')
+    else:
+        write(path, replace_once(text, BIONIC_PIN_OLD, BIONIC_PIN_NEW, 'run-bionic.sh fast cores'), crlf)
+        print('tools/android/device/run-bionic.sh: patched (CUSA08054 fast cores on MediaTek, as DMC4/Basara)')
+
+
+# ---- GPU page tracking: stale protection (sds-android-pmfault) ----
+# A POCO F6 run stopped with "Guest fault (signal 11) ... address 0x10bfa91638" right after
+# "Tracking memory region 0x10bf200000 - 0x10bf756000 which is not fully GPU mapped": the game
+# read its own heap (Unity's allocator freeing a block) in a page the texture cache still kept
+# protected, but the rasterizer no longer counted that memory as GPU mapped, so neither
+# ReadMemory nor OnWriteFault took the fault and the process died. Such a fault now releases
+# the page (read/write again) and the game goes on; the GPU copy of that page may be stale.
+PM_MARK = 'sds-android-pmfault'
+PM_STATIC_OLD = '    inline static Vulkan::Rasterizer* rasterizer;\n'
+PM_STATIC_NEW = PM_STATIC_OLD + '    inline static Impl* instance; // sds-android-pmfault\n'
+PM_HANDLER_OLD = ('        if (Common::IsWriteError(context)) {\n'
+                  '            Gow3Stats::Timer timer{Gow3Stats::t_write_faults};\n'
+                  '            return rasterizer->OnWriteFault(addr, is_gpu_thread);\n'
+                  '        } else {\n'
+                  '            Gow3Stats::read_faults.fetch_add(1, std::memory_order_relaxed);\n'
+                  '            Gow3Stats::Timer timer{Gow3Stats::t_read_faults};\n'
+                  '            return rasterizer->ReadMemory(addr, 8, is_gpu_thread);\n'
+                  '        }\n'
+                  '        return false;\n'
+                  '    }\n')
+PM_HANDLER_NEW = ('        bool handled;\n'
+                  '        if (Common::IsWriteError(context)) {\n'
+                  '            Gow3Stats::Timer timer{Gow3Stats::t_write_faults};\n'
+                  '            handled = rasterizer->OnWriteFault(addr, is_gpu_thread);\n'
+                  '        } else {\n'
+                  '            Gow3Stats::read_faults.fetch_add(1, std::memory_order_relaxed);\n'
+                  '            Gow3Stats::Timer timer{Gow3Stats::t_read_faults};\n'
+                  '            handled = rasterizer->ReadMemory(addr, 8, is_gpu_thread);\n'
+                  '        }\n'
+                  '        return handled || (instance && instance->ReleaseStalePage(addr)); // sds-android-pmfault\n'
+                  '    }\n'
+                  '\n'
+                  '    // sds-android-pmfault: a page still protected for memory the rasterizer no longer\n'
+                  '    // counts as GPU mapped (see UpdatePageWatchers\' warning): give it back to the game.\n'
+                  '    bool ReleaseStalePage(VAddr addr) {\n'
+                  '        const u64 page = addr >> PM_PAGE_BITS;\n'
+                  '        if (page >= NUM_ADDRESS_PAGES) {\n'
+                  '            return false;\n'
+                  '        }\n'
+                  '        if (cached_pages[page].Perms() == Core::MemoryPermission::ReadWrite) {\n'
+                  '            return false; // not a page this tracker protected\n'
+                  '        }\n'
+                  '        Protect(page << PM_PAGE_BITS, PM_PAGE_SIZE, Core::MemoryPermission::ReadWrite);\n'
+                  '        static std::atomic<u32> released{0};\n'
+                  '        const u32 n = released.fetch_add(1, std::memory_order_relaxed) + 1;\n'
+                  '        if (n <= 4 || (n & (n - 1)) == 0) {\n'
+                  '            std::printf("GPU: page %#llx was still protected outside GPU-mapped memory: "\n'
+                  '                        "released (%u so far)\\n",\n'
+                  '                        static_cast<unsigned long long>(page << PM_PAGE_BITS), n);\n'
+                  '        }\n'
+                  '        return true;\n'
+                  '    }\n')
+PM_CTOR_OLD = ('struct SignalImpl : public PageManager::Impl {\n'
+               '    SignalImpl(Vulkan::Rasterizer* rasterizer_) : Impl() {\n'
+               '        rasterizer = rasterizer_;\n')
+PM_CTOR_NEW = PM_CTOR_OLD + '        instance = this; // sds-android-pmfault\n'
+
+
+# ---- sds-android-shadows: shadows off (launcher Graphics > Shadows, dmc.ini dmc_shadows) ----
+# GOW3_DMC_NO_SHADOWS (dmc-android-shadows3) only takes square depth maps without stencil; Unity's shadow maps in The
+# Seven Deadly Sins are 2048x1024 and 4096x2048 D32S8 (GOW3_GPU_PROFILE, Seeker 2026-12-12). GOW3_SHADOW_SIZES=WxH,...
+# also counts depth-only draws into those sizes as shadow casters; the map is still cleared, nothing is drawn into it.
+SHADOW_MARK = 'sds-android-shadows'
+SHADOW_WH_OLD = '        const u32 w = depth_image.info.size.width, h = depth_image.info.size.height;\n'
+SHADOW_WH_NEW = SHADOW_WH_OLD + """        static const std::vector<std::pair<u32, u32>> shadow_sizes = [] { // sds-android-shadows
+            std::vector<std::pair<u32, u32>> list;
+            const char* v = std::getenv("GOW3_SHADOW_SIZES");
+            for (std::string rest = v ? v : ""; !rest.empty();) {
+                const size_t comma = rest.find(',');
+                const std::string item = rest.substr(0, comma);
+                rest = comma == std::string::npos ? std::string{} : rest.substr(comma + 1);
+                const size_t x = item.find('x');
+                if (x != std::string::npos) {
+                    list.emplace_back(u32(std::strtoul(item.c_str(), nullptr, 10)),
+                                      u32(std::strtoul(item.c_str() + x + 1, nullptr, 10)));
+                }
+            }
+            return list;
+        }();
+        const bool listed_size = std::find(shadow_sizes.begin(), shadow_sizes.end(), std::pair{w, h}) != shadow_sizes.end();
+"""
+SHADOW_KEPT_OLD = '        if (!any_color && !depth_image.info.props.has_stencil && !(w == h && w >= 256)) {\n'
+SHADOW_KEPT_NEW = '        if (!any_color && !listed_size && !depth_image.info.props.has_stencil && !(w == h && w >= 256)) {\n'
+SHADOW_SKIP_OLD = '        if (!any_color && !depth_image.info.props.has_stencil && w == h && w >= 256) {\n'
+SHADOW_SKIP_NEW = ('        if (!any_color && (listed_size || (!depth_image.info.props.has_stencil && w == h && w >= 256))) {'
+                   ' // sds-android-shadows\n')
+SHADOW_RB_OLD = '    echo "SDS: fast cores ${GOW3_THOR_CPUS:-not pinned} (SDS_PIN, GOW3_THOR_CPUS in sds.env)"\n'
+SHADOW_RB_NEW = SHADOW_RB_OLD + """    sds_shadows=$(sed -n 's/^dmc_shadows=//p' "${GOW3_CONFIG:-/nonexistent}" 2>/dev/null | tail -n 1) # sds-android-shadows
+    if [ "${sds_shadows:-0}" = 0 ]; then # off unless turned on (Graphics > Shadows)
+        export GOW3_DMC_NO_SHADOWS=${GOW3_DMC_NO_SHADOWS:-1} GOW3_SHADOW_SIZES=${GOW3_SHADOW_SIZES:-2048x1024,4096x2048}
+    fi
+    echo "SDS: shadows ${sds_shadows:-0} (0 = off), GOW3_DMC_NO_SHADOWS=${GOW3_DMC_NO_SHADOWS:-0} ${GOW3_SHADOW_SIZES:-}"
+"""
+
+
+def shadows(root):
+    name = 'gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp'
+    path = root / name
+    text, crlf = read(path)
+    if SHADOW_MARK in text:
+        print(f'{name} (Unity shadow maps): already patched')
+    else:
+        for old, new in ((SHADOW_WH_OLD, SHADOW_WH_NEW), (SHADOW_KEPT_OLD, SHADOW_KEPT_NEW), (SHADOW_SKIP_OLD, SHADOW_SKIP_NEW)):
+            text = replace_once(text, old, new, f'{name} shadows')
+        write(path, text, crlf)
+        print(f'{name}: patched (GOW3_SHADOW_SIZES: Unity shadow maps for shadows off)')
+    name = 'tools/android/device/run-bionic.sh'
+    path = root / name
+    text, crlf = read(path)
+    if SHADOW_MARK in text:
+        print(f'{name} (SDS shadows): already patched')
+    else:
+        write(path, replace_once(text, SHADOW_RB_OLD, SHADOW_RB_NEW, f'{name} shadows'), crlf)
+        print(f'{name}: patched (CUSA08054 shadows off by default, launcher Graphics > Shadows)')
+
+
+# ---- sds-android-shadowq: OFF / LOW / MEDIUM / HIGH from the launcher's Shadows card (dmc.ini sds_shadow_quality) ----
+# SDS_SHADOW_QUALITY (runtime_sds.c) sets Unity's own shadow settings; OFF also keeps sds-android-shadows' skip of the
+# 2048x1024 / 4096x2048 maps in case a scene turns shadows on by itself. Default OFF, as before.
+SHADOWQ_MARK = 'sds-android-shadowq'
+SHADOWQ_OLD = """    sds_shadows=$(sed -n 's/^dmc_shadows=//p' "${GOW3_CONFIG:-/nonexistent}" 2>/dev/null | tail -n 1) # sds-android-shadows
+    if [ "${sds_shadows:-0}" = 0 ]; then # off unless turned on (Graphics > Shadows)
+        export GOW3_DMC_NO_SHADOWS=${GOW3_DMC_NO_SHADOWS:-1} GOW3_SHADOW_SIZES=${GOW3_SHADOW_SIZES:-2048x1024,4096x2048}
+    fi
+    echo "SDS: shadows ${sds_shadows:-0} (0 = off), GOW3_DMC_NO_SHADOWS=${GOW3_DMC_NO_SHADOWS:-0} ${GOW3_SHADOW_SIZES:-}"
+"""
+SHADOWQ_NEW = """    sds_shadowq=$(sed -n 's/^sds_shadow_quality=//p' "${GOW3_CONFIG:-/nonexistent}" 2>/dev/null | tail -n 1) # sds-android-shadowq
+    case "${sds_shadowq:-off}" in
+        low) export SDS_SHADOW_QUALITY=${SDS_SHADOW_QUALITY:-1} ;;
+        medium) export SDS_SHADOW_QUALITY=${SDS_SHADOW_QUALITY:-2} ;;
+        high) export SDS_SHADOW_QUALITY=${SDS_SHADOW_QUALITY:-3} ;;
+        *) sds_shadowq=off
+           export SDS_SHADOW_QUALITY=${SDS_SHADOW_QUALITY:-0} GOW3_DMC_NO_SHADOWS=${GOW3_DMC_NO_SHADOWS:-1}
+           export GOW3_SHADOW_SIZES=${GOW3_SHADOW_SIZES:-2048x1024,4096x2048} ;; # sds-android-shadows (sds-android-shadowq: OFF)
+    esac
+    echo "SDS: shadows $sds_shadowq (SDS_SHADOW_QUALITY=$SDS_SHADOW_QUALITY; launcher Patch > Shadows)"
+"""
+
+
+def shadowq(root):
+    path = root / 'tools/android/device/run-bionic.sh'
+    text, crlf = read(path)
+    if SHADOWQ_MARK in text:
+        print('tools/android/device/run-bionic.sh (SDS shadow quality): already patched')
+        return
+    write(path, replace_once(text, SHADOWQ_OLD, SHADOWQ_NEW, 'run-bionic.sh shadow quality'), crlf)
+    print('tools/android/device/run-bionic.sh: patched (CUSA08054 shadows OFF / LOW / MEDIUM / HIGH)')
+
+
+# ---- sds-android-cheats: the launcher's Cheat tab and the in-game menu (gow3data/cheats.state, as DMC4's) ----
+# runtime_sds.c installs the cheats at every start (all as cheats.state says, off when it is not there) and reads the
+# file again every 300 ms; dmc.ini sds_cheats=0 leaves them out. sds-android-cheats2 replaces the first version
+# (SDS_CHEATS from dmc.ini sds_cheat_*, applied once at start).
+CHEATS_MARK = 'sds-android-cheats2'
+CHEATS_OLD = '    echo "SDS: shadows $sds_shadowq (SDS_SHADOW_QUALITY=$SDS_SHADOW_QUALITY; launcher Patch > Shadows)"\n'
+CHEATS_V1 = """    if [ -z "${SDS_CHEATS:-}" ]; then # sds-android-cheats: runtime_sds.c writes them into the game's code
+        for sds_cheat in health magic onehit; do
+            [ "$(sed -n "s/^sds_cheat_$sds_cheat=//p" "${GOW3_CONFIG:-/nonexistent}" 2>/dev/null | tail -n 1)" = 1 ] &&
+                SDS_CHEATS=${SDS_CHEATS:+$SDS_CHEATS,}$sds_cheat
+        done
+    fi
+    export SDS_CHEATS=${SDS_CHEATS:-}
+    echo "SDS: cheats ${SDS_CHEATS:-none} (launcher Patch > Cheats)"
+"""
+CHEATS_NEW = CHEATS_OLD + """    rm -f "$data_root/cheats.state.on" # sds-android-cheats2: runtime_sds.c writes it when the cheats are in
+    if [ "$(sed -n 's/^sds_cheats=//p' "${GOW3_CONFIG:-/nonexistent}" 2>/dev/null | tail -n 1)" != 0 ]; then
+        export SDS_CHEATS_FILE="$data_root/cheats.state"
+        echo "SDS: cheats ($(tr '\\n' ' ' < "$SDS_CHEATS_FILE" 2>/dev/null); launcher Cheat tab, in-game menu > Cheat)"
+    fi
+"""
+
+
+def cheats(root):
+    path = root / 'tools/android/device/run-bionic.sh'
+    text, crlf = read(path)
+    if CHEATS_MARK in text:
+        print('tools/android/device/run-bionic.sh (SDS cheats): already patched')
+        return
+    if CHEATS_V1 in text:  # the first version, in the in-place tree
+        text = text.replace(CHEATS_V1, '')
+    write(path, replace_once(text, CHEATS_OLD, CHEATS_NEW, 'run-bionic.sh cheats'), crlf)
+    print('tools/android/device/run-bionic.sh: patched (CUSA08054 cheats: gow3data/cheats.state, live)')
+
+
+def page_manager(root):
+    path = root / 'gpu' / 'shadps4' / 'video_core' / 'page_manager.cpp'
+    text, crlf = read(path)
+    if PM_MARK in text:
+        print('gpu video_core/page_manager.cpp: already patched')
+        return
+    text = replace_once(text, PM_STATIC_OLD, PM_STATIC_NEW, 'page_manager.cpp static')
+    text = replace_once(text, PM_HANDLER_OLD, PM_HANDLER_NEW, 'page_manager.cpp fault handler')
+    text = replace_once(text, PM_CTOR_OLD, PM_CTOR_NEW, 'page_manager.cpp SignalImpl')
+    write(path, text, crlf)
+    print('gpu video_core/page_manager.cpp: patched (stale protected pages released instead of a crash)')
+
+
+# ---- sds-android-padlog: input diagnosis ----
+# A POCO player's Meliodas only turned on the spot with the stick, never walked: log each change
+# of the controller state SDS receives ("Runtime: pad file: buttons ... sticks ..."), as DmC does.
+PADLOG_OLD = 'if [ "${GOW3_GAME_TITLE:-}" = CUSA01022 ]; then export GOW3_PAD_QUIET=0; fi\n'
+PADLOG_NEW = ('if [ "${GOW3_GAME_TITLE:-}" = CUSA01022 ] || [ "${GOW3_GAME_TITLE:-}" = CUSA08054 ]; then'
+              ' export GOW3_PAD_QUIET=0; fi # sds-android-padlog\n')
+
+
+def padlog(root):
+    path = root / 'tools' / 'android' / 'device' / 'run-bionic.sh'
+    text, crlf = read(path)
+    if 'sds-android-padlog' in text:
+        print('tools/android/device/run-bionic.sh (pad log): already patched')
+        return
+    write(path, replace_once(text, PADLOG_OLD, PADLOG_NEW, 'run-bionic.sh pad log'), crlf)
+    print('tools/android/device/run-bionic.sh: patched (CUSA08054 logs controller changes)')
+
+
+# sds-android-mali: on Mali (MediaTek Dimensity / Helio, Tensor, Exynos with PanVK): a memory barrier after
+# every render pass (GOW3_PASS_BARRIER, the Sengoku Basara 4 fix for blocks from earlier frames
+# while the camera moves). The draw pipeline stays as on the desktop (Unity); sds.env:
+# GOW3_PASS_BARRIER=0, GOW3_DRAW_PIPE_MALI=1 to try it. The barrier's code is in vk_scheduler.cpp (bsr_android_patch.py).
+SDS_MALI_OLD = '    echo "SDS: exports $GOW3_LINKED_EXPORTS, FEX TSO $FEX_TSOENABLED, direct memory $GOW3_DMEM_MB MiB, toggles $(cat "$data_root/gow3.toggles")"\nfi\n'
+SDS_MALI_NEW = ('    echo "SDS: exports $GOW3_LINKED_EXPORTS, FEX TSO $FEX_TSOENABLED, direct memory $GOW3_DMEM_MB MiB, toggles $(cat "$data_root/gow3.toggles")"' + '\n'
+    '    if [ -e /dev/mali0 ]; then # sds-android-mali\n'
+    '        export GOW3_PASS_BARRIER=${GOW3_PASS_BARRIER:-1} GOW3_DRAW_PIPE=${GOW3_DRAW_PIPE_MALI:-$GOW3_DRAW_PIPE}\n'
+    '        echo "SDS: Mali: barrier after every render pass ($GOW3_PASS_BARRIER), draw pipe $GOW3_DRAW_PIPE"\n'
+    '    fi\n'
+    'fi\n')
+
+# sds-android-recomp: a personal APK (sds_android_apk.sh) carries the recomp module made from your own eboot
+# (sds_make_recomp.sh, B4S-Android's lifter: Unity's engine only, Mono and the plugins stay under FEX);
+# QuinaRecomp installs it at files/quina_b4s/bsr_recomp.so and the engine's code runs from it (B4S-Android's
+# bridge, bsr_recomp_patch.py). sds.env: SDS_RECOMP=0 FEX only; SDS_RECOMP=<path> another module.
+SDS_RECOMP_OLD = ('    export SDS_SAVE_DIR=$data_root/sds_savedata_memory\n'
+                  '    mkdir -p "$SDS_SAVE_DIR"\n')
+SDS_RECOMP_NEW = SDS_RECOMP_OLD + (
+    '    sds_mod=${SDS_RECOMP:-$files/quina_b4s/bsr_recomp.so} # sds-android-recomp\n'
+    '    if [ "$sds_mod" != 0 ] && [ -f "$sds_mod" ]; then\n'
+    '        export B4S_RECOMP=$sds_mod B4S_PRIVATE_DIR=$files B4S_RECOMP_BOOT=$base/data/boot-linked.bin\n'
+    '        echo "SDS: recompiled code from $sds_mod"\n'
+    '    fi\n')
 
 
 def main():
@@ -1081,7 +1622,29 @@ def main():
     else:
         print('src/import_names.inc: already patched')
 
+    page_manager(ROOT)
     android(ROOT)
+    shadows(ROOT) # sds-android-shadows (after android: the fast-cores line)
+    shadowq(ROOT) # sds-android-shadowq
+    cheats(ROOT) # sds-android-cheats
+    padlog(ROOT)
+
+    path = ROOT / 'tools' / 'android' / 'device' / 'run-bionic.sh'
+    text, crlf = read(path)
+    if 'sds-android-mali' in text:
+        print('tools/android/device/run-bionic.sh (CUSA08054 Mali): already patched')
+    else:
+        write(path, replace_once(text, SDS_MALI_OLD, SDS_MALI_NEW, 'run-bionic.sh CUSA08054 Mali'), crlf)
+        print('tools/android/device/run-bionic.sh: patched (CUSA08054 on Mali: barrier after every render pass, draw pipe)')
+    text, crlf = read(path)
+    if 'sds-android-recomp' in text:
+        print('tools/android/device/run-bionic.sh (CUSA08054 recomp module): already patched')
+    else:
+        write(path, replace_once(text, SDS_RECOMP_OLD, SDS_RECOMP_NEW, 'run-bionic.sh CUSA08054 recomp'), crlf)
+        print('tools/android/device/run-bionic.sh: patched (CUSA08054 runs a personal APK\'s recomp module)')
+    sched = ROOT / 'gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp'
+    if 'bsr-android-passbarrier' not in sched.read_text(encoding='utf-8', errors='replace'):
+        print('WARNING: vk_scheduler.cpp has no GOW3_PASS_BARRIER yet: run bsr_android_patch.py first')
 
 if __name__ == '__main__':
     main()
